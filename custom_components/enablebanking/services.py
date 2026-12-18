@@ -162,7 +162,9 @@ async def _async_get_transactions(hass: HomeAssistant, call: ServiceCall) -> Ser
     except EnableBankingError as err:
         raise HomeAssistantError(f"Could not fetch transactions for {entity_id}: {err}") from err
 
-    transactions = [summarise_transaction(t) for t in raw]
+    # list[Any], not list[dict[str, Any]]: list is invariant, so the latter is not
+    # assignable to the list[JsonValueType] that ServiceResponse expects.
+    transactions: list[Any] = [summarise_transaction(t) for t in raw]
     total = round(sum(t["amount"] for t in transactions if t["amount"] is not None), 2)
     return {
         "entity_id": entity_id,
