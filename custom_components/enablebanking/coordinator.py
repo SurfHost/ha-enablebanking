@@ -325,7 +325,10 @@ class EnableBankingCoordinator(DataUpdateCoordinator[EnableBankingData]):
 
         for stable_id, ab in fresh.items():
             if stable_id in rate_limited_ids:
-                ab.rate_limited_until = back_off_until
+                # Skipped accounts keep their running back-off; only a fresh
+                # 429 starts a new one.
+                if stable_id not in skip_ids:
+                    ab.rate_limited_until = back_off_until
             else:
                 ab.last_polled_at = now
                 ab.rate_limited_until = None

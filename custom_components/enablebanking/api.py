@@ -408,6 +408,9 @@ class EnableBankingClient:
                 if fallback and stable_id in fallback:
                     _LOGGER.debug("Skipping %s > rate-limit back-off active", uid[:8])
                     out[stable_id] = fallback[stable_id]
+                    # Report it as rate-limited so the coordinator neither
+                    # marks it freshly polled nor clears its back-off.
+                    rate_limited.add(stable_id)
                 continue
 
             # Resolve the account's IBAN / display fields. Order of preference:
