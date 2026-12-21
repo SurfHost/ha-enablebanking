@@ -73,8 +73,18 @@ jobs:
           enable-cache: false
       - name: Install dev dependencies
         run: uv sync --extra dev
+      # Home Assistant pins habluetooth in its own constraints file, not in its package
+      # metadata, so "uv sync" takes the newest one. The pytest plugin patches functions
+      # by name in the pinned version and fails on any other. Reading the pin from the
+      # installed Home Assistant keeps this right when that is updated.
+      - name: Match Home Assistant's habluetooth
+        run: >-
+          uv pip install habluetooth --constraint
+          "$(uv run --no-sync python -c 'import homeassistant, pathlib;
+          print(pathlib.Path(homeassistant.__file__).with_name("package_constraints.txt"))')"
+      # --no-sync, or uv puts the newest habluetooth back.
       - name: pytest
-        run: uv run pytest
+        run: uv run --no-sync pytest
 
   release-gate:
     # Tag pushes only. Without this check a tag can advertise one version while the
