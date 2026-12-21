@@ -16,9 +16,10 @@ The integration uses **Enable Banking** as the licensed TPP (Third Party Provide
 - Revolut Business supported: select ASPSP "Revolut" with account type "Business"
 - Unit follows the account currency (EUR shows as `€`, others as their ISO code such as `NOK` or `SEK`), with `state_class: total`, `device_class: monetary`
 - `enablebanking.get_transactions` action: fetch an account's transactions for a date range on demand
-- Attributes per sensor: IBAN, account name, product, currency, balance type, reference date, bank name, `last_polled_at`, `last_error`, `stale`, `consent_expires_at`, `consent_days_remaining`
+- Attributes per sensor: IBAN, account name, product, currency, balance type, reference date, bank name, `last_polled_at`, `last_success_at`, `last_error`, `stale`, `consent_expires_at`, `consent_days_remaining`
 - Scheduled polling at fixed local times (10:00, 14:00, 18:00, 22:00) with per-entry minute jitter > exactly four polls/day, aligned with PSD2's cap
 - **Never-unavailable sensors**: balances are cached to disk and displayed even during rate-limits, network blips, consent expiry, or the first moment after an HA restart before the first poll runs
+- **Repair issue when one account stops updating**, even if the other accounts at that bank still work
 - Graceful 180-day consent expiry: proactive 14-day warning, renew early with **Reconfigure**, automatic reauth UI when the consent lapses
 - **Self-renewing API token**: the integration stores your application private key and signs a fresh 23-hour JWT itself, so there is no token to paste and nothing that silently expires
 - Reauth flow that revalidates the existing bank session first, so an expired token is a one-click fix with no bank round-trip
@@ -104,14 +105,15 @@ Select ASPSP **Revolut** and account type **Business**. Enable Banking uses a si
 | Key | Description |
 |-----|-------------|
 | `iban` | Account IBAN |
-| `account_name` | Account name or product |
+| `account_name` | Account name or product; otherwise the bank and masked IBAN |
 | `product` | Product type from the bank |
 | `currency` | ISO currency code |
 | `balance_type` | Balance type code (CLBD, ITAV, …) |
 | `reference_date` | Date of the reported balance |
 | `aspsp` | Bank name (useful for templates across multiple entries) |
 | `last_polled_at` | ISO timestamp of the last successful fetch for this account |
-| `last_error` | Short tag if the most recent poll attempt failed: `rate_limited`, `network`, `consent_expired`, `auth`, `api`. Empty string on success. |
+| `last_success_at` | Same moment as `last_polled_at`, under a clearer name |
+| `last_error` | Short tag if the most recent poll did not refresh this account: `aspsp_error` (the bank refused or failed), `no_balance`, `rate_limited`, `network`, `consent_expired`, `auth`, `api`. Empty string on success. |
 | `stale` | Boolean, true when `last_polled_at` is older than 16 h (twice the 8 h nominal interval; the schedule itself is fixed, see below) |
 | `consent_expires_at` | ISO timestamp when the PSD2 consent expires |
 | `consent_days_remaining` | Integer days until expiry |
@@ -233,6 +235,7 @@ Instead of a configurable interval, the integration polls at four fixed local ti
 - **Staggered startup.** The catch-up (when it does run) is jittered 0-60 s per entry, so four banks don't all burst at the same second.
 - **Per-account back-off.** If a single account returns 429, that account's next scheduled slot is skipped entirely, then normal cadence resumes. Other accounts under the same bank keep polling.
 - **Sensors never go `unavailable`.** On any failure (rate limit, network, consent expiry, API error) the sensor keeps displaying the last known balance. The `last_error` attribute tells you why the latest attempt failed; the `stale` attribute flips to `true` once the cache is older than 16 hours.
+- **One failing account does not stay hidden.** If the bank refuses a single account, the others keep updating and that sensor's `last_error` says why. After 3 failed polls in a row, or 24 hours, a repair issue appears under **Settings > System > Repairs**. Its fix starts **Reconfigure**. The issue disappears after the next successful poll.
 - **Self-renewing token.** The stored private key lets the coordinator mint a new JWT whenever the current one is within 30 minutes of expiry, so an expired token never costs you a poll or a manual step.
 - **Smart reauth.** If reauth is triggered while the bank session is in fact still alive, the flow mints a token, revalidates that session and finishes without a bank round-trip. Only a genuinely dead session sends you back to the bank's login page.
 
@@ -254,6 +257,16 @@ PSD2 limits unattended Account Information consent to **180 days**, after which 
 
 You do not need to regenerate your application private key unless you revoked it at Enable Banking. The JWT is never your problem: the integration signs and renews it on its own.
 
+## Known ASPSP limitations
+
+### Openbank: `ASPSP_ERROR` on every scheduled poll
+
+Openbank can refuse balance requests with `HTTP 400 / ASPSP_ERROR` after working once, right after linking. Enable Banking [describes this code](https://enablebanking.com/docs/faq/) as an uncategorised failure on the bank's side, so the integration cannot tell the exact reason.
+
+- **No missing header or field is documented.** Enable Banking accepts `Psu-Ip-Address`, `Psu-User-Agent` and similar headers, but they state that the user is present. Its FAQ says a fetch triggered by a schedule should send none of them, so this integration does not. The `/auth` and `/sessions` requests have no documented option for background access either, and the documentation has no rules specific to Openbank.
+- **What to try:** re-link through the repair issue or **Reconfigure**. If it keeps failing, look up the request in the log of the Enable Banking Control Panel and contact their support.
+- **Link the same bank login only once.** At Spanish banks on the Redsys platform, [a new authorisation invalidates the previous one](https://enablebanking.com/docs/markets/es/) for the same user. Enable Banking does not say whether this applies to Openbank, but a second link (another config entry or another app using your Enable Banking account) is worth ruling out.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
@@ -264,7 +277,7 @@ You do not need to regenerate your application private key unless you revoked it
 | Entry loads but no sensors appear | The consent granted no accounts. The log says so at WARNING level; check in the Enable Banking dashboard that the account is linked and the app's Account Information service is not restricted |
 | Sensor shows `unavailable` | Consent expired or bank revoked access, use the Reconfigure button under *Attention required* in Devices & Services |
 | No **Reconfigure** in the **⋮** menu | You are on 0.6.12 or older; renewing before expiry needs 0.6.13 or later |
-| Balance stuck / not updating | Check HA log at `logger: custom_components.enablebanking: debug` |
+| Balance stuck / not updating | Check the sensor's `last_error` attribute and **Settings > System > Repairs**. For `aspsp_error`, see [Known ASPSP limitations](#known-aspsp-limitations). For details, check HA log at `logger: custom_components.enablebanking: debug` |
 
 ## License
 

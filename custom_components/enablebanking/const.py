@@ -35,6 +35,17 @@ DEFAULT_SCAN_INTERVAL: Final = 8 * 60 * 60
 # figure is not lost; deciding between 16 h and 24 h is a behaviour change.
 STALE_THRESHOLD_HOURS: Final = 24
 
+# Raise a repair issue once an account has failed this many polls in a row, or
+# has been failing for this long, whichever comes first.
+FAILURE_ISSUE_POLLS: Final = 3
+FAILURE_ISSUE_HOURS: Final = 24
+
+# Per-account error tags, shown in the sensor's `last_error` attribute.
+ERROR_ASPSP: Final = "aspsp_error"
+ERROR_API: Final = "api"
+ERROR_NO_BALANCE: Final = "no_balance"
+ERROR_RATE_LIMITED: Final = "rate_limited"
+
 # Storage (persistent on-disk balance cache, one file per config entry).
 STORAGE_VERSION: Final = 1
 

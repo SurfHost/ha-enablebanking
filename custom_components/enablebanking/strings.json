@@ -90,5 +90,39 @@
         "name": "Balance"
       }
     }
+  },
+  "issues": {
+    "account_refused": {
+      "title": "{aspsp_name} account {account} is not updating",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "{aspsp_name} account {account} is not updating",
+            "description": "{aspsp_name} account {account} has not updated since {since}: the bank refuses requests (ASPSP_ERROR). The sensor still shows the last known balance.\n\nTry re-linking the bank. Submit to start **Reconfigure**, which gives you a new bank link. This message disappears once a poll succeeds."
+          }
+        },
+        "abort": {
+          "reconfigure": "Continue in the Reconfigure dialog to re-link your bank.",
+          "reconfigure_manually": "Open **Settings > Devices & services > Enable Banking**, click the **⋮** menu next to your bank and choose **Reconfigure**.",
+          "entry_not_found": "This bank is no longer set up in Home Assistant."
+        }
+      }
+    },
+    "account_failing": {
+      "title": "{aspsp_name} account {account} is not updating",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "{aspsp_name} account {account} is not updating",
+            "description": "{aspsp_name} account {account} has not updated since {since}: fetching the balance keeps failing (`{error}`, see the Home Assistant log for details). The sensor still shows the last known balance.\n\nRe-linking the bank may help. Submit to start **Reconfigure**, which gives you a new bank link. This message disappears once a poll succeeds."
+          }
+        },
+        "abort": {
+          "reconfigure": "Continue in the Reconfigure dialog to re-link your bank.",
+          "reconfigure_manually": "Open **Settings > Devices & services > Enable Banking**, click the **⋮** menu next to your bank and choose **Reconfigure**.",
+          "entry_not_found": "This bank is no longer set up in Home Assistant."
+        }
+      }
+    }
   }
 }

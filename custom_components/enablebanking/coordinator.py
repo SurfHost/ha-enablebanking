@@ -24,10 +24,15 @@ Design notes (v0.5.0):
 - **Per-account 429 back-off**: a rate-limited UID gets
   ``rate_limited_until = now + 4 hours`` stamped on its cached entry. The
   next scheduled poll skips it; the one after resumes.
+
+- **Per-account failures** do not fail the poll. They are tracked in
+  ``self._health``, logged once per change, shown on that account's sensor, and
+  raised as a repair issue when they persist.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timedelta
 from typing import Any
@@ -35,20 +40,26 @@ from typing import Any
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .api import EnableBankingClient
+from .api import EnableBankingClient, mask_iban
 from .const import (
     CONF_APP_ID,
     CONF_ASPSP_NAME,
     CONF_CONSENT_EXPIRES_AT,
     CONF_JWT,
     CONF_PRIVATE_KEY,
+    CONF_SESSION_ID,
     CONSENT_WARNING_DAYS,
     DOMAIN,
+    ERROR_ASPSP,
+    ERROR_RATE_LIMITED,
+    FAILURE_ISSUE_HOURS,
+    FAILURE_ISSUE_POLLS,
     POLL_HOURS,
     STORAGE_VERSION,
 )
@@ -60,7 +71,7 @@ from .errors import (
     EnableBankingSessionError,
 )
 from .jwt_helper import jwt_seconds_remaining, mint_jwt
-from .models import AccountBalance, EnableBankingData
+from .models import AccountBalance, AccountFailure, AccountHealth, EnableBankingData
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +96,7 @@ class EnableBankingCoordinator(DataUpdateCoordinator[EnableBankingData]):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=None,  # scheduled polling > we drive refresh ourselves
         )
@@ -93,6 +105,7 @@ class EnableBankingCoordinator(DataUpdateCoordinator[EnableBankingData]):
         self.last_error: str = ""
         self._warned_expiry = False
         self._cached: dict[str, AccountBalance] = {}
+        self._health: dict[str, AccountHealth] = {}
         # Pre-0.6.5 cache entries were keyed by the session uid and carry no
         # stable_id, so they can't seed a (stable_id-keyed) sensor directly.
         # We hold them here and adopt them on the first poll > which knows the
@@ -202,6 +215,22 @@ class EnableBankingCoordinator(DataUpdateCoordinator[EnableBankingData]):
 
         self.last_refresh = _parse_iso(stored.get("last_polled_at"))
 
+        # A different session means the user relinked since these failures were
+        # recorded. Start counting afresh, so the repair issue does not return
+        # before the new link has been tried.
+        same_session = stored.get("session") == self._session_token()
+        for stable_id, raw in (stored.get("health") or {}).items():
+            if not isinstance(raw, dict):
+                continue
+            health = _health_from_stored(raw)
+            if not same_session:
+                health.consecutive_failures = 0
+                health.failing_since = None
+                health.failure_error = ""
+            self._health[stable_id] = health
+            # Issues do not survive a restart, and polls are hours apart.
+            self._update_issue(stable_id, health)
+
         if self._cached:
             _LOGGER.debug(
                 "Hydrated %d account(s) from cache for entry %s",
@@ -222,8 +251,29 @@ class EnableBankingCoordinator(DataUpdateCoordinator[EnableBankingData]):
                 "accounts": {
                     stable_id: _balance_to_stored(ab) for stable_id, ab in self._cached.items()
                 },
+                "session": self._session_token(),
+                "health": {
+                    stable_id: _health_to_stored(health)
+                    for stable_id, health in self._health.items()
+                },
             }
         )
+
+    def _session_token(self) -> str:
+        """Identifies the bank session without storing its id a second time."""
+        session_id = str(self.config_entry.data.get(CONF_SESSION_ID, ""))
+        return hashlib.sha256(session_id.encode()).hexdigest()[:12]
+
+    def account_error(self, stable_id: str) -> str:
+        """Why the latest poll did not refresh this account, "" if it did.
+
+        A poll that failed as a whole takes precedence over the account's own
+        last known error.
+        """
+        if self.last_error:
+            return self.last_error
+        health = self._health.get(stable_id)
+        return health.last_error if health is not None else ""
 
     def cached_account(self, stable_id: str) -> AccountBalance | None:
         return self._cached.get(stable_id)
@@ -291,10 +341,11 @@ class EnableBankingCoordinator(DataUpdateCoordinator[EnableBankingData]):
             )
 
         try:
-            fresh, rate_limited_ids = await self.client.async_get_all_balances(
+            result = await self.client.async_get_all_balances(
                 fallback=self._cached,
                 skip_ids=skip_ids,
                 legacy_by_uid=self._legacy_by_uid or None,
+                aspsp_name=self._aspsp_name,
             )
         except EnableBankingAuthenticationError as err:
             self.last_error = "auth"
@@ -323,13 +374,31 @@ class EnableBankingCoordinator(DataUpdateCoordinator[EnableBankingData]):
         self.last_refresh = now
         back_off_until = now + _BACK_OFF
 
+        fresh = result.accounts
         for stable_id, ab in fresh.items():
-            if stable_id in rate_limited_ids:
+            self._cached[stable_id] = ab
+            if stable_id in skip_ids:
+                continue  # not polled, so neither a success nor a failure
+            if stable_id in result.rate_limited:
                 ab.rate_limited_until = back_off_until
+            elif stable_id in result.failures:
+                ab.rate_limited_until = None
             else:
                 ab.last_polled_at = now
                 ab.rate_limited_until = None
-            self._cached[stable_id] = ab
+                self._record_success(stable_id)
+
+        for stable_id in result.rate_limited:
+            # Expected under PSD2 and handled by the back-off: report it, but do
+            # not count it towards (or against) a run of failures.
+            self._health.setdefault(stable_id, AccountHealth()).last_error = ERROR_RATE_LIMITED
+        for stable_id, failure in result.failures.items():
+            self._record_failure(stable_id, failure, now)
+        if result.seen:
+            # No longer shared with us (relinked without it): nothing to repair.
+            for stable_id in set(self._health) - result.seen:
+                del self._health[stable_id]
+                self._delete_issue(stable_id)
 
         # Drop legacy (pre-0.6.5) entries we've now adopted into the stable
         # cache so they aren't re-considered on later polls.
@@ -351,6 +420,94 @@ class EnableBankingCoordinator(DataUpdateCoordinator[EnableBankingData]):
         return EnableBankingData(
             accounts=dict(self._cached),
             consent_expires_at=self._parse_consent_expires(),
+        )
+
+    # ------------------------------------------------------------------ #
+    # Per-account failures                                                 #
+    # ------------------------------------------------------------------ #
+
+    @property
+    def _aspsp_name(self) -> str:
+        return str(self.config_entry.data.get(CONF_ASPSP_NAME) or "")
+
+    def _last_success(self, stable_id: str) -> datetime | None:
+        ab = self._cached.get(stable_id)
+        return ab.last_polled_at if ab is not None else None
+
+    def _record_success(self, stable_id: str) -> None:
+        health = self._health.pop(stable_id, None)
+        self._delete_issue(stable_id)
+        if health is not None and health.consecutive_failures:
+            _LOGGER.info(
+                "%s account %s is updating again after %d failed poll(s)",
+                self._aspsp_name,
+                mask_iban(health.iban) or health.name,
+                health.consecutive_failures,
+            )
+
+    def _record_failure(self, stable_id: str, failure: AccountFailure, now: datetime) -> None:
+        health = self._health.setdefault(stable_id, AccountHealth())
+        changed = not health.consecutive_failures or failure.error != health.failure_error
+        health.last_error = health.failure_error = failure.error
+        health.consecutive_failures += 1
+        health.failing_since = health.failing_since or now
+        health.iban = failure.iban
+        health.name = failure.name
+
+        last_success = self._last_success(stable_id)
+        _LOGGER.log(
+            logging.WARNING if changed else logging.DEBUG,
+            "%s account %s could not be updated (%s, %d poll(s) in a row, last success: %s): %s",
+            self._aspsp_name,
+            mask_iban(failure.iban) or failure.name,
+            failure.error,
+            health.consecutive_failures,
+            _local_date(last_success) if last_success else "never",
+            failure.message,
+        )
+        self._update_issue(stable_id, health)
+
+    def _issue_id(self, stable_id: str) -> str:
+        token = hashlib.sha256(stable_id.encode()).hexdigest()[:16]
+        return f"{self._issue_prefix}{token}"
+
+    @property
+    def _issue_prefix(self) -> str:
+        return f"account_failing_{self.config_entry.entry_id}_"
+
+    def _delete_issue(self, stable_id: str) -> None:
+        ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(stable_id))
+
+    def delete_issues(self) -> None:
+        """Drop this entry's issues on unload; loading it raises them again."""
+        for stable_id in self._health:
+            self._delete_issue(stable_id)
+
+    def _update_issue(self, stable_id: str, health: AccountHealth) -> None:
+        """Raise the repair issue if this account has been failing for too long."""
+        if health.failing_since is None:
+            return
+        failing_for = dt_util.utcnow() - health.failing_since
+        if health.consecutive_failures < FAILURE_ISSUE_POLLS and failing_for <= timedelta(
+            hours=FAILURE_ISSUE_HOURS
+        ):
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            self._issue_id(stable_id),
+            data={"entry_id": self.config_entry.entry_id},
+            is_fixable=True,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=(
+                "account_refused" if health.failure_error == ERROR_ASPSP else "account_failing"
+            ),
+            translation_placeholders={
+                "aspsp_name": self._aspsp_name or "Enable Banking",
+                "account": health.iban or health.name,
+                "since": _local_date(self._last_success(stable_id) or health.failing_since),
+                "error": health.failure_error,
+            },
         )
 
     # ------------------------------------------------------------------ #
@@ -437,6 +594,33 @@ def _balance_to_stored(ab: AccountBalance) -> dict[str, Any]:
         "last_polled_at": ab.last_polled_at.isoformat() if ab.last_polled_at else None,
         "rate_limited_until": ab.rate_limited_until.isoformat() if ab.rate_limited_until else None,
     }
+
+
+def _health_from_stored(data: dict[str, Any]) -> AccountHealth:
+    failures = data.get("consecutive_failures")
+    return AccountHealth(
+        last_error=str(data.get("last_error", "")),
+        consecutive_failures=failures if isinstance(failures, int) else 0,
+        failing_since=_parse_iso(data.get("failing_since")),
+        failure_error=str(data.get("failure_error", "")),
+        iban=str(data.get("iban", "")),
+        name=str(data.get("name", "")),
+    )
+
+
+def _health_to_stored(health: AccountHealth) -> dict[str, Any]:
+    return {
+        "last_error": health.last_error,
+        "consecutive_failures": health.consecutive_failures,
+        "failing_since": health.failing_since.isoformat() if health.failing_since else None,
+        "failure_error": health.failure_error,
+        "iban": health.iban,
+        "name": health.name,
+    }
+
+
+def _local_date(value: datetime) -> str:
+    return str(dt_util.as_local(value).date().isoformat())
 
 
 def _parse_iso(value: Any) -> datetime | None:

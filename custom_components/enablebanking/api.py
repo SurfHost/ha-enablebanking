@@ -23,6 +23,7 @@ See https://enablebanking.com/docs/api/reference/ for the full surface.
 from __future__ import annotations
 
 import hashlib
+import json as jsonlib
 import logging
 import secrets
 from datetime import UTC, date, datetime, timedelta
@@ -30,15 +31,22 @@ from typing import Any
 
 import aiohttp
 
-from .const import ENABLE_BANKING_API_URL, REDIRECT_URL
+from .const import (
+    ENABLE_BANKING_API_URL,
+    ERROR_API,
+    ERROR_ASPSP,
+    ERROR_NO_BALANCE,
+    REDIRECT_URL,
+)
 from .errors import (
     EnableBankingAPIError,
+    EnableBankingASPSPError,
     EnableBankingAuthenticationError,
     EnableBankingConnectionError,
     EnableBankingRateLimitError,
     EnableBankingSessionError,
 )
-from .models import AccountBalance
+from .models import AccountBalance, AccountFailure, BalancesResult
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -161,6 +169,10 @@ class EnableBankingClient:
                         f"PSD2 rate limit exceeded at ASPSP: {text[:200]}"
                     )
                 if response.status >= 400:
+                    if _error_code(text) == "ASPSP_ERROR":
+                        raise EnableBankingASPSPError(
+                            f"Enable Banking HTTP {response.status}: {text[:200]}"
+                        )
                     raise EnableBankingAPIError(
                         f"Enable Banking HTTP {response.status}: {text[:200]}"
                     )
@@ -336,19 +348,21 @@ class EnableBankingClient:
         skip_ids: set[str] | None = None,
         fetch_details: bool = True,
         legacy_by_uid: dict[str, AccountBalance] | None = None,
-    ) -> tuple[dict[str, AccountBalance], set[str]]:
-        """Return (accounts, rate_limited_ids) for the current session.
+        aspsp_name: str = "",
+    ) -> BalancesResult:
+        """Return the outcome per account for the current session.
 
         Accounts are keyed by ``stable_id`` (Enable Banking's
         ``identification_hash``), not the session ``uid`` > the uid changes on
         every reauth, the stable_id does not.
 
         ``fallback`` is the coordinator's previous per-stable_id data. If an
-        account's balance fetch hits a 429 (or is in ``skip_ids`` for
-        back-off), we return its previous ``AccountBalance`` rather than
-        dropping the sensor. The returned ``rate_limited_ids`` set tells
-        the coordinator which accounts need a back-off flag set on their
-        cached entry.
+        account's balance fetch fails (or is in ``skip_ids`` for back-off),
+        we return its previous ``AccountBalance`` rather than dropping the
+        sensor. ``rate_limited`` in the result tells the coordinator which
+        accounts need a back-off flag set on their cached entry; ``failures``
+        holds every other per-account error. Logging those is up to the
+        coordinator, which knows whether the failure is new.
 
         Session payload shape (observed for N26 and similar ASPSPs):
             {
@@ -388,13 +402,15 @@ class EnableBankingClient:
                 session.get("status"),
                 sorted(session.keys()),
             )
-            return {}, set()
+            return BalancesResult()
 
-        out: dict[str, AccountBalance] = {}
-        rate_limited: set[str] = set()
+        result = BalancesResult()
+        out = result.accounts
+        rate_limited = result.rate_limited
         for uid in uids:
             meta = metadata.get(uid, {})
             stable_id = _account_stable_id(meta, uid)
+            result.seen.add(stable_id)
             _LOGGER.debug(
                 "metadata for %s (stable %s): keys=%s",
                 uid[:8],
@@ -420,7 +436,11 @@ class EnableBankingClient:
                 # Pre-0.6.5 last-known balance, keyed by the (current) uid.
                 prev = legacy_by_uid.get(uid)
             iban = _account_iban(meta) or (prev.iban if prev else "")
-            name = _account_display_name(meta) or (prev.name if prev else "")
+            name = _account_display_name(meta)
+            if not name and prev and prev.name not in (prev.iban, _short_token(stable_id)):
+                # A cached IBAN or token was itself a fallback. Rebuild it below,
+                # since the IBAN may have become known since.
+                name = prev.name
             product = meta.get("product") if isinstance(meta.get("product"), str) else None
             if not product and prev and prev.product:
                 product = prev.product
@@ -453,7 +473,22 @@ class EnableBankingClient:
 
             # Name must never depend on the session uid (it churns on reauth);
             # fall back to a stable short token derived from stable_id.
-            name = name or iban or _short_token(stable_id)
+            name = name or _fallback_name(aspsp_name, iban, stable_id)
+
+            def fail(
+                error: str,
+                message: object,
+                *,
+                # Bound now: the loop variables change on the next account.
+                uid: str = uid,
+                stable_id: str = stable_id,
+                iban: str = iban,
+                name: str = name,
+                prev: AccountBalance | None = prev,
+            ) -> None:
+                result.failures[stable_id] = AccountFailure(error, str(message), iban, name)
+                if prev is not None:
+                    out[stable_id] = _adopt_previous(prev, stable_id, uid, name)
 
             try:
                 balances = await self.async_get_account_balances(uid)
@@ -472,11 +507,7 @@ class EnableBankingClient:
                         name,
                         err,
                     )
-                    # Adopt the previous value under the resolved stable_id
-                    # (prev may be a legacy uid-keyed entry from before 0.6.5).
-                    prev.stable_id = stable_id
-                    prev.account_id = uid
-                    out[stable_id] = prev
+                    out[stable_id] = _adopt_previous(prev, stable_id, uid, name)
                 else:
                     _LOGGER.warning(
                         "Rate limited on %s and no previous balance to fall back on. Error: %s",
@@ -485,7 +516,7 @@ class EnableBankingClient:
                     )
                 continue
             except EnableBankingAPIError as err:
-                _LOGGER.warning("Skipping account %s (%s): %s", name, uid, err)
+                fail(ERROR_ASPSP if isinstance(err, EnableBankingASPSPError) else ERROR_API, err)
                 continue
 
             _LOGGER.debug(
@@ -498,12 +529,7 @@ class EnableBankingClient:
 
             picked = _pick_preferred_balance(balances)
             if picked is None:
-                _LOGGER.warning(
-                    "No usable balance for %s (%s); raw balances=%r",
-                    name,
-                    uid,
-                    balances,
-                )
+                fail(ERROR_NO_BALANCE, f"no usable balance in {balances!r}")
                 continue
 
             amount_raw = picked.get("balance_amount") or picked.get("amount") or {}
@@ -517,7 +543,7 @@ class EnableBankingClient:
                 except (TypeError, ValueError):
                     amount = None
             if amount is None:
-                _LOGGER.warning("Could not parse amount for %s; picked=%r", uid, picked)
+                fail(ERROR_NO_BALANCE, f"could not parse the amount in {picked!r}")
                 continue
 
             out[stable_id] = AccountBalance(
@@ -535,11 +561,37 @@ class EnableBankingClient:
             )
 
         _LOGGER.debug(
-            "async_get_all_balances produced %d account balance(s); %d rate-limited",
+            "async_get_all_balances produced %d account balance(s); %d rate-limited, %d failed",
             len(out),
             len(rate_limited),
+            len(result.failures),
         )
-        return out, rate_limited
+        return result
+
+
+def _error_code(text: str) -> str:
+    """The ``error`` field of an Enable Banking error body, or "" without one."""
+    try:
+        body = jsonlib.loads(text)
+    except ValueError:
+        return ""
+    code = body.get("error") if isinstance(body, dict) else None
+    return code if isinstance(code, str) else ""
+
+
+def _adopt_previous(prev: AccountBalance, stable_id: str, uid: str, name: str) -> AccountBalance:
+    """Keep the previous balance, under the ids of the current session.
+
+    ``prev`` may be a legacy uid-keyed entry from before 0.6.5, and the uid
+    changes on every relink.
+    """
+    prev.stable_id = stable_id
+    prev.account_id = uid
+    if prev.iban:
+        # Without an IBAN the entity takes its name from this field, so only
+        # refresh it where it is purely informational.
+        prev.name = name
+    return prev
 
 
 def _collect_accounts(
@@ -611,6 +663,22 @@ def _account_stable_id(meta: dict[str, Any], uid: str) -> str:
 def _short_token(value: str) -> str:
     """A short, stable, filesystem/name-safe token derived from ``value``."""
     return hashlib.sha256(value.encode()).hexdigest()[:8]
+
+
+def mask_iban(iban: str) -> str:
+    """Shorten an IBAN for logs and labels: ``ES02…0708``."""
+    return f"{iban[:4]}…{iban[-4:]}" if len(iban) > 8 else iban
+
+
+def _fallback_name(aspsp_name: str, iban: str, stable_id: str) -> str:
+    """Name for an account the bank gives none: ``Openbank ES02…0708``.
+
+    Without an IBAN this stays the bare token: such an account's entity is named
+    after it, so adding the bank would change the entity id of new sensors.
+    """
+    if iban:
+        return f"{aspsp_name} {mask_iban(iban)}".strip()
+    return _short_token(stable_id)
 
 
 def _account_iban(meta: dict[str, Any]) -> str:

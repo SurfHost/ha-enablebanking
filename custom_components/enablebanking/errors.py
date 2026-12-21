@@ -25,5 +25,12 @@ class EnableBankingAPIError(EnableBankingError):
     """Raised when Enable Banking returns an unexpected error."""
 
 
+class EnableBankingASPSPError(EnableBankingAPIError):
+    """Raised on error code ASPSP_ERROR: the bank failed or refused the request.
+
+    Unlike other HTTP 400s this does not mean our request was malformed.
+    """
+
+
 class EnableBankingRateLimitError(EnableBankingAPIError):
     """Raised when the ASPSP returns HTTP 429 (PSD2 4-polls-per-day cap)."""

@@ -276,7 +276,10 @@ class EnableBankingBalanceSensor(EnableBankingEntity, SensorEntity):
         attrs["last_polled_at"] = (
             account.last_polled_at.isoformat() if account.last_polled_at else None
         )
-        attrs["last_error"] = self.coordinator.last_error
+        # Same moment as last_polled_at, which only moves on success; that name
+        # is kept for existing templates.
+        attrs["last_success_at"] = attrs["last_polled_at"]
+        attrs["last_error"] = self.coordinator.account_error(self._stable_id)
         attrs["stale"] = _is_stale(account, self.coordinator.update_interval)
 
         data = self.coordinator.data

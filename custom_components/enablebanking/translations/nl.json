@@ -90,5 +90,39 @@
         "name": "Saldo"
       }
     }
+  },
+  "issues": {
+    "account_refused": {
+      "title": "{aspsp_name}-rekening {account} wordt niet bijgewerkt",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "{aspsp_name}-rekening {account} wordt niet bijgewerkt",
+            "description": "{aspsp_name}-rekening {account} is niet bijgewerkt sinds {since}: de bank weigert verzoeken (ASPSP_ERROR). De sensor toont nog het laatst bekende saldo.\n\nProbeer de bank opnieuw te koppelen. Verstuur om **Herconfigureer** te starten; je krijgt dan een nieuwe banklink. Deze melding verdwijnt zodra het ophalen weer lukt."
+          }
+        },
+        "abort": {
+          "reconfigure": "Ga verder in het venster Herconfigureer om je bank opnieuw te koppelen.",
+          "reconfigure_manually": "Open **Instellingen > Apparaten & diensten > Enable Banking**, klik op het **⋮**-menu naast je bank en kies **Herconfigureer**.",
+          "entry_not_found": "Deze bank is niet meer ingesteld in Home Assistant."
+        }
+      }
+    },
+    "account_failing": {
+      "title": "{aspsp_name}-rekening {account} wordt niet bijgewerkt",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "{aspsp_name}-rekening {account} wordt niet bijgewerkt",
+            "description": "{aspsp_name}-rekening {account} is niet bijgewerkt sinds {since}: het ophalen van het saldo mislukt steeds (`{error}`, zie het Home Assistant-logboek voor details). De sensor toont nog het laatst bekende saldo.\n\nOpnieuw koppelen kan helpen. Verstuur om **Herconfigureer** te starten; je krijgt dan een nieuwe banklink. Deze melding verdwijnt zodra het ophalen weer lukt."
+          }
+        },
+        "abort": {
+          "reconfigure": "Ga verder in het venster Herconfigureer om je bank opnieuw te koppelen.",
+          "reconfigure_manually": "Open **Instellingen > Apparaten & diensten > Enable Banking**, klik op het **⋮**-menu naast je bank en kies **Herconfigureer**.",
+          "entry_not_found": "Deze bank is niet meer ingesteld in Home Assistant."
+        }
+      }
+    }
   }
 }

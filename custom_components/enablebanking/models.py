@@ -39,6 +39,51 @@ class AccountBalance:
 
 
 @dataclass(slots=True)
+class AccountFailure:
+    """Why one account's balance could not be fetched in one poll."""
+
+    error: str
+    message: str
+    iban: str
+    name: str
+
+
+@dataclass(slots=True)
+class BalancesResult:
+    """Outcome of polling every account in a session.
+
+    ``accounts`` also holds previous balances kept as a fallback, so an account
+    was only really refreshed if it is absent from ``rate_limited``,
+    ``failures`` and the caller's own ``skip_ids``. ``seen`` is every account
+    the session exposes, whatever its outcome.
+    """
+
+    accounts: dict[str, AccountBalance] = field(default_factory=dict)
+    rate_limited: set[str] = field(default_factory=set)
+    failures: dict[str, AccountFailure] = field(default_factory=dict)
+    seen: set[str] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class AccountHealth:
+    """Error state of one account across polls. Persisted with the cache.
+
+    Kept apart from ``AccountBalance`` because an account can fail without ever
+    having delivered a balance. The time of the last success is
+    ``AccountBalance.last_polled_at``.
+    """
+
+    last_error: str = ""
+    consecutive_failures: int = 0
+    failing_since: datetime | None = None
+    # The error behind the current run of failures. Differs from last_error
+    # when a rate limit, which is not counted as a failure, came in between.
+    failure_error: str = ""
+    iban: str = ""
+    name: str = ""
+
+
+@dataclass(slots=True)
 class EnableBankingData:
     """Container for all Enable Banking data from one coordinator poll."""
 

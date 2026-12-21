@@ -3,6 +3,20 @@
 Releases up to and including 0.6.11 are described in the
 [GitHub release notes](https://github.com/SurfHost/ha-enablebanking/releases).
 
+## [0.8.0] - 2026-12-21
+
+### Added
+- **Repair issue for an account that stops updating.** When one account fails 3 polls in a row, or for more than 24 hours, a repair issue names the bank, the account and the date of the last update. Its fix starts **Reconfigure**, so you can re-link the bank. The issue disappears after the next successful poll. Rate limits do not count, since the back-off already handles them.
+- **`last_success_at` attribute** on the balance sensor: when this account was last fetched successfully.
+
+### Fixed
+- **Errors on a single account were silent.** When the bank refused one account while the rest of the poll worked, the sensor kept its old balance with an empty `last_error`. `last_error` is now tracked per account, with new values `aspsp_error` (the bank refused or failed, `ASPSP_ERROR`) and `no_balance` (the bank answered without a usable balance). A rate limit on one account now shows as `rate_limited` too.
+- **A skipped poll counted as a successful one.** An account skipped because of the rate-limit back-off still got a new `last_polled_at`, and its back-off was cleared early. Both now stay as they were until the account is really polled.
+- **The log did not say which account failed, and repeated itself every poll.** The message now has the bank, the masked IBAN, the number of failed polls in a row and the last success. It is a warning when the failure starts or changes, and debug after that.
+
+### Changed
+- **Accounts without a name of their own** now get the bank and masked IBAN as `account_name` (`Openbank ES02…0708`) instead of the full IBAN or a code such as `0ab1a680`. An account whose IBAN is unknown keeps the code. Entity IDs and unique IDs do not change.
+
 ## [0.7.1] - 2026-11-24
 
 ### Changed
